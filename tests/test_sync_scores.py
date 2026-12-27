@@ -1,9 +1,11 @@
 import io
 import json
 import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import IncompleteRead
 import pathlib
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -65,7 +67,7 @@ class SyncScoresTests(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 _merge_openrouter_scores(cached, {"data": rows, "meta": {"as_of": "now"}})
 
-    def test_main_preserves_cache_on_missing_key_and_failed_refresh(self):
+    def test_main_preserves_cache_on_missing_key_failed_refresh_and_empty_scores(self):
         cached = {"benchmarks": {
             name: {"models": [{"model": "cached"}]}
             for name in ("gpqa_diamond", "aime", "humanitys_last_exam", "mmlu_pro")
@@ -76,34 +78,41 @@ class SyncScoresTests(unittest.TestCase):
             path.write_text(original, encoding="utf-8")
             args = argparse.Namespace(source_url=None, current_file=path, api_key=None)
             with patch("scripts.sync_scores._parse_args", return_value=args):
-                with patch.dict("os.environ", {}, clear=True), patch("scripts.sync_scores._load_openrouter_scores") as fetch:
-                    main()
-                    fetch.assert_not_called()
-                with patch.dict("os.environ", {"OPENROUTER_API_KEY": "example-key"}):
-                    with patch("scripts.sync_scores._load_openrouter_scores", side_effect=HTTPError(OPENROUTER_URL, 401, "Unauthorized", {}, None)):
+                with patch.dict("os.environ", {}, clear=True), patch("scripts.sync_scores.build_opener") as opener:
+                    with self.assertRaisesRegex(ValueError, "ARTIFICIAL_ANALYSIS_API_KEY"):
                         main()
-                    with patch("scripts.sync_scores._load_openrouter_scores", side_effect=IncompleteRead(b"partial")):
-                        main()
+                    opener.assert_not_called()
+                with patch.dict("os.environ", {"ARTIFICIAL_ANALYSIS_API_KEY": "example-key"}):
+                    for response in (HTTPError(DEFAULT_SOURCE_URL, 401, "Unauthorized", {}, None),
+                                     IncompleteRead(b"partial"), {"data": []}):
+                        with self.subTest(response=response):
+                            with patch("scripts.sync_scores._load_json_from_url") as fetch:
+                                if isinstance(response, Exception):
+                                    fetch.side_effect = response
+                                    with self.assertRaises(type(response)):
+                                        main()
+                                else:
+                                    fetch.return_value = response
+                                    with self.assertRaisesRegex(ValueError, "no requested benchmark scores"):
+                                        main()
+                                fetch.assert_called_once_with(DEFAULT_SOURCE_URL, "example-key")
             self.assertEqual(original, path.read_text(encoding="utf-8"))
 
-    def test_main_refreshes_gpqa_and_preserves_other_cached_scores(self):
+    def test_main_refreshes_model_scores_and_preserves_missing_cached_scores(self):
         cached = {"benchmarks": {
             name: {"models": [{"model": "cached"}]}
             for name in ("gpqa_diamond", "aime", "humanitys_last_exam", "mmlu_pro")
         }}
-        payload = {"meta": {"as_of": "2026-11-20T00:00:00Z"}, "data": [
-            {"source": "openrouter", "benchmark_type": "gpqa_diamond", "model_permaslug": "a",
-             "display_name": "A", "accuracy": 0.75, "total_tasks": 198}
-        ]}
+        payload = {"data": [{"id": "a", "name": "A", "evaluations": {"gpqa": 0.75}}]}
         with tempfile.TemporaryDirectory() as temp_dir:
             path = pathlib.Path(temp_dir) / "current.json"
             path.write_text(json.dumps(cached), encoding="utf-8")
             args = argparse.Namespace(source_url=None, current_file=path, api_key="cli-key")
             with patch("scripts.sync_scores._parse_args", return_value=args):
                 with patch.dict("os.environ", {}, clear=True):
-                    with patch("scripts.sync_scores._load_openrouter_scores", return_value=payload) as fetch:
+                    with patch("scripts.sync_scores._load_json_from_url", return_value=payload) as fetch:
                         main()
-                        fetch.assert_called_once_with("cli-key")
+                        fetch.assert_called_once_with(DEFAULT_SOURCE_URL, "cli-key")
             result = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual("A", result["benchmarks"]["gpqa_diamond"]["models"][0]["model"])
             self.assertEqual(cached["benchmarks"]["aime"], result["benchmarks"]["aime"])
@@ -120,7 +129,9 @@ class SyncScoresTests(unittest.TestCase):
             ]},
         ]
         responses = [io.BytesIO(json.dumps(page).encode()) for page in pages]
-        with patch("scripts.sync_scores.urlopen", side_effect=responses) as urlopen:
+        with patch("scripts.sync_scores.build_opener") as opener:
+            urlopen = opener.return_value.open
+            urlopen.side_effect = responses
             payload = _load_json_from_url(DEFAULT_SOURCE_URL + "?filter=test", "test-key")
 
         self.assertEqual(DEFAULT_SOURCE_URL + "?filter=test&page=2", urlopen.call_args_list[1].args[0].full_url)
@@ -132,22 +143,105 @@ class SyncScoresTests(unittest.TestCase):
 
     def test_load_model_pages_rejects_invalid_pagination(self):
         page = {"pagination": {"page": 2, "total_pages": 2}, "data": []}
-        with patch("scripts.sync_scores.urlopen", return_value=io.BytesIO(json.dumps(page).encode())):
+        with patch("scripts.sync_scores.build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(page).encode())
             with self.assertRaises(ValueError):
+                _load_json_from_url(DEFAULT_SOURCE_URL, "test-key")
+
+    def test_main_fetches_all_pages_before_writing(self):
+        first = {"pagination": {"page": 1, "total_pages": 2}, "data": [
+            {"id": "a", "name": "A", "evaluations": {"aime": 0.4, "gpqa": 0.4}}
+        ]}
+        second = {"pagination": {"page": 2, "total_pages": 2}, "data": [
+            {"id": "b", "name": "B", "evaluations": {"hle": 0.8, "mmlu_pro": 0.8}}
+        ]}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = pathlib.Path(temp_dir) / "current.json"
+            args = argparse.Namespace(source_url=None, current_file=path, api_key="cli-key")
+            with patch("scripts.sync_scores._parse_args", return_value=args), \
+                 patch("scripts.sync_scores.build_opener") as opener:
+                opener.return_value.open.side_effect = [
+                    io.BytesIO(json.dumps(page).encode()) for page in (first, second)
+                ]
+                main()
+                self.assertEqual(2, opener.return_value.open.call_count)
+                self.assertEqual(DEFAULT_SOURCE_URL + "?page=2", opener.return_value.open.call_args.args[0].full_url)
+            snapshot = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual("B", snapshot["benchmarks"]["humanitys_last_exam"]["models"][0]["model"])
+            self.assertEqual("B", snapshot["benchmarks"]["mmlu_pro"]["models"][0]["model"])
+
+    def test_main_preserves_snapshot_when_later_page_fails(self):
+        first = {"pagination": {"page": 1, "total_pages": 2}, "data": []}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = pathlib.Path(temp_dir) / "current.json"
+            path.write_text('{"original": true}', encoding="utf-8")
+            args = argparse.Namespace(source_url=None, current_file=path, api_key="cli-key")
+            with patch("scripts.sync_scores._parse_args", return_value=args), \
+                 patch("scripts.sync_scores.build_opener") as opener:
+                opener.return_value.open.side_effect = [
+                    io.BytesIO(json.dumps(first).encode()), HTTPError(DEFAULT_SOURCE_URL, 403, "Forbidden", {}, None)
+                ]
+                with self.assertRaises(HTTPError):
+                    main()
+            self.assertEqual('{"original": true}', path.read_text(encoding="utf-8"))
+
+    def test_later_page_rejects_non_integer_pagination(self):
+        first = {"pagination": {"page": 1, "total_pages": 2}, "data": []}
+        second = {"pagination": {"page": 2, "total_pages": 2.0}, "data": []}
+        with patch("scripts.sync_scores.build_opener") as opener:
+            opener.return_value.open.side_effect = [io.BytesIO(json.dumps(page).encode()) for page in (first, second)]
+            with self.assertRaisesRegex(ValueError, "pagination"):
                 _load_json_from_url(DEFAULT_SOURCE_URL, "test-key")
 
     def test_load_model_pages_propagates_later_page_failure(self):
         first = {"pagination": {"page": 1, "total_pages": 2}, "data": []}
         error = HTTPError(DEFAULT_SOURCE_URL, 403, "Forbidden", {}, None)
-        with patch("scripts.sync_scores.urlopen", side_effect=[io.BytesIO(json.dumps(first).encode()), error]):
+        with patch("scripts.sync_scores.build_opener") as opener:
+            opener.return_value.open.side_effect = [io.BytesIO(json.dumps(first).encode()), error]
             with self.assertRaises(HTTPError):
                 _load_json_from_url(DEFAULT_SOURCE_URL, "test-key")
 
     def test_load_custom_url_does_not_follow_pagination(self):
         payload = {"pagination": {"page": 1, "total_pages": 2}, "data": []}
-        with patch("scripts.sync_scores.urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as urlopen:
+        with patch("scripts.sync_scores.build_opener") as opener:
+            urlopen = opener.return_value.open
+            urlopen.return_value = io.BytesIO(json.dumps(payload).encode())
             self.assertEqual(payload, _load_json_from_url("https://example.com/scores", None))
         urlopen.assert_called_once()
+
+    def test_key_is_not_sent_to_redirect_target(self):
+        requests = []
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("x-api-key")))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/target")
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with self.assertRaises(HTTPError):
+                _load_json_from_url(f"http://127.0.0.1:{server.server_port}/source", "test-key")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+        self.assertEqual([("/source", "test-key")], requests)
+
+    def test_custom_source_does_not_receive_environment_key(self):
+        args = argparse.Namespace(source_url="https://example.com/scores", current_file=pathlib.Path("unused"), api_key=None)
+        with patch("scripts.sync_scores._parse_args", return_value=args), \
+             patch.dict("os.environ", {"ARTIFICIAL_ANALYSIS_API_KEY": "example-key"}), \
+             patch("scripts.sync_scores._load_json_from_url", return_value={}) as fetch, \
+             patch("scripts.sync_scores.sync_scores"):
+            main()
+        fetch.assert_called_once_with(args.source_url, None)
 
     def test_extract_snapshot_accepts_direct_shape(self):
         payload = {

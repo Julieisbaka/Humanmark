@@ -70,11 +70,24 @@ python scripts/build_benchmark_index.py
 python scripts/sync_scores.py
 ```
 
-Set `OPENROUTER_API_KEY` locally, or as a GitHub Actions repository secret, to
-refresh GPQA Diamond scores from OpenRouter. AIME, Humanity's Last Exam and
-MMLU-Pro retain their cached scores. If the key is missing or the API refresh
-fails, the existing snapshot is retained and a warning is logged. A complete
-cached snapshot is required.
+The default score refresh uses the Artificial Analysis language models API.
+Individual benchmark scores require a Pro or Commercial API key; see the
+[API documentation](https://artificialanalysis.ai/data-api/docs).
+
+- For GitHub Actions, add or update the repository secret
+  `ARTIFICIAL_ANALYSIS_API_KEY` in **Settings → Secrets and variables → Actions**.
+  An existing key can be reused if it has the required access.
+- Locally, set `ARTIFICIAL_ANALYSIS_API_KEY` in your environment, or supply
+  `--api-key` to `scripts/sync_scores.py`.
+- After merging, run **Actions → Refresh model scores → Run workflow** to verify.
+
+The refresh fetches every page before writing. If the key is missing, the API
+fails, or no requested benchmark scores are returned, the command fails without
+replacing the snapshot. Benchmarks absent from an otherwise successful response
+retain their cached scores; the command fails if those cached scores are missing.
+Custom HTTPS sources and local JSON files can be selected with `--source-url`.
+The environment key is only sent to the Artificial Analysis model endpoint;
+use `--api-key` explicitly if a custom HTTPS source needs a key.
 
 These commands will refresh:
 

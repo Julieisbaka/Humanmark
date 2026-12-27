@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 try:
     from scripts.build_benchmark_index import load_benchmark_definitions
@@ -104,6 +104,13 @@ def _load_json_from_path(path: Path) -> dict[str, Any]:
 
 
 def _load_json_from_url(url: str, api_key: str | None) -> dict[str, Any]:
+    parts = urlsplit(url)
+    is_model_endpoint = (parts.scheme, parts.netloc, parts.path) == (
+        "https", "artificialanalysis.ai", "/api/v2/language/models"
+    )
+    if is_model_endpoint and not api_key:
+        raise ValueError("ARTIFICIAL_ANALYSIS_API_KEY is required for the default model endpoint.")
+
     headers = {"Accept": "application/json"}
 
     if api_key:
@@ -111,17 +118,14 @@ def _load_json_from_url(url: str, api_key: str | None) -> dict[str, Any]:
 
     def fetch(page_url: str) -> dict[str, Any]:
         request = Request(page_url, headers=headers)
-        with urlopen(request, timeout=60) as response:
+        with build_opener(_NoRedirect()).open(request, timeout=60) as response:
             return json.loads(response.read().decode("utf-8"))
 
     payload = fetch(url)
-    parts = urlsplit(url)
-    pagination = payload.get("pagination")
-    if (parts.scheme, parts.netloc, parts.path) != ("https", "artificialanalysis.ai", "/api/v2/language/models"):
+    if not is_model_endpoint:
         return payload
 
-    if not api_key:
-        raise ValueError("ARTIFICIAL_ANALYSIS_API_KEY is required for the default model endpoint.")
+    pagination = payload.get("pagination")
     if not isinstance(pagination, dict) or not isinstance(payload.get("data"), list):
         raise ValueError("Invalid model list pagination response.")
     page = pagination.get("page")
@@ -137,6 +141,8 @@ def _load_json_from_url(url: str, api_key: str | None) -> dict[str, Any]:
         if (
             not isinstance(next_payload.get("data"), list)
             or not isinstance(next_pagination, dict)
+            or type(next_pagination.get("page")) is not int
+            or type(next_pagination.get("total_pages")) is not int
             or next_pagination.get("page") != next_page
             or next_pagination.get("total_pages") != total_pages
         ):
@@ -231,7 +237,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--source-url",
         default=None,
-        help="Optional legacy HTTPS URL or file path for a complete score payload; defaults to OpenRouter with cached fallback.",
+        help="HTTPS URL or file path for a score payload; defaults to Artificial Analysis.",
     )
     parser.add_argument(
         "--api-key",
@@ -249,34 +255,38 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    source_url = args.source_url or DEFAULT_SOURCE_URL
+    parts = urlsplit(source_url)
+    is_model_endpoint = (parts.scheme, parts.netloc, parts.path) == (
+        "https", "artificialanalysis.ai", "/api/v2/language/models"
+    )
 
-    if args.source_url is None:
-        cached = _load_json_from_path(args.current_file)
-        if not isinstance(cached.get("benchmarks"), dict) or not all(
-            isinstance(cached["benchmarks"].get(cfg["id"]), dict)
-            and isinstance(cached["benchmarks"][cfg["id"]].get("models"), list)
-            and bool(cached["benchmarks"][cfg["id"]]["models"])
-            for cfg in load_benchmark_definitions()
-        ):
-            raise ValueError("A complete cached score snapshot is required.")
-        api_key = args.api_key or os.getenv("OPENROUTER_API_KEY")
-        if not api_key:
-            print("OPENROUTER_API_KEY not configured; retaining cached score snapshot.", file=sys.stderr)
-            return
-        try:
-            updated = _merge_openrouter_scores(cached, _load_openrouter_scores(api_key))
-        except (HTTPError, URLError, HTTPException, ValueError, TimeoutError, OSError) as exc:
-            print(f"OpenRouter score refresh failed ({exc}); retaining cached score snapshot.", file=sys.stderr)
-            return
-        _write_json(args.current_file, updated)
-        print(f"Wrote refreshed GPQA scores to {args.current_file}")
+    if is_model_endpoint:
+        payload = _load_json_from_url(source_url, args.api_key or os.getenv("ARTIFICIAL_ANALYSIS_API_KEY"))
+        snapshot = _extract_snapshot(payload)
+        benchmarks = snapshot["benchmarks"]
+        if not any(benchmark["models"] for benchmark in benchmarks.values()):
+            raise ValueError("Artificial Analysis returned no requested benchmark scores; check API key access.")
+        missing = [key for key, benchmark in benchmarks.items() if not benchmark["models"]]
+        if missing:
+            cached = _load_json_from_path(args.current_file)
+            cached_benchmarks = cached.get("benchmarks")
+            if not isinstance(cached_benchmarks, dict):
+                raise ValueError("A cached score snapshot is required for missing benchmarks.")
+            for key in missing:
+                benchmark = cached_benchmarks.get(key)
+                if not isinstance(benchmark, dict) or not isinstance(benchmark.get("models"), list) or not benchmark["models"]:
+                    raise ValueError(f"No current or cached scores for {key}.")
+                benchmarks[key] = benchmark
+            print(f"Retaining cached scores for: {', '.join(missing)}.", file=sys.stderr)
+        _write_json(args.current_file, snapshot)
+        print(f"Wrote refreshed score snapshot to {args.current_file}")
         return
 
-    if args.source_url.startswith(("http://", "https://")):
-        source_url = _validate_source_url(args.source_url)
-        payload = _load_json_from_url(source_url, args.api_key or os.getenv("ARTIFICIAL_ANALYSIS_API_KEY"))
+    if source_url.startswith(("http://", "https://")):
+        payload = _load_json_from_url(_validate_source_url(source_url), args.api_key)
     else:
-        payload = _load_json_from_path(Path(args.source_url))
+        payload = _load_json_from_path(Path(source_url))
 
     output = sync_scores(payload, args.current_file.resolve())
     print(f"Wrote refreshed score snapshot to {output}")
@@ -285,5 +295,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (HTTPError, URLError, ValueError) as exc:
+    except (HTTPError, URLError, HTTPException, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
